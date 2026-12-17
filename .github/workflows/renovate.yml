@@ -49,7 +49,7 @@ env:
   # npm versioning, because a bare major is a range there rather than an invalid
   # semver — so this is rewritten to `45`, never to a full version.
   # renovate: datasource=npm depName=renovate versioning=npm
-  RENOVATE_VERSION: 44
+  RENOVATE_VERSION: 45
 
 jobs:
   validate:
