@@ -192,6 +192,34 @@ impl Manifest {
 
 // ── HTTP ──────────────────────────────────────────────────────────────────────
 
+type Response = ureq::http::Response<ureq::Body>;
+
+/// A request that did not succeed.
+///
+/// ureq reports an error status as a bare code by default and drops the response. The
+/// response is what carries the `WWW-Authenticate` challenge and the registry's own error
+/// text, so [`send`] keeps it.
+#[derive(Debug)]
+enum HttpError {
+    Status(u16, Response),
+    Transport(ureq::Error),
+}
+
+/// Send a request, turning an error status into [`HttpError::Status`] with its response.
+fn send(req: ureq::RequestBuilder<ureq::typestate::WithoutBody>) -> Result<Response, HttpError> {
+    let response = req
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .call()
+        .map_err(HttpError::Transport)?;
+    let status = response.status().as_u16();
+    if status >= 400 {
+        return Err(HttpError::Status(status, response));
+    }
+    Ok(response)
+}
+
 /// Perform a GET, transparently answering a `401` bearer challenge.
 ///
 /// Registries advertise where to get an anonymous token in the `WWW-Authenticate` header, so
@@ -205,18 +233,23 @@ fn get_with_auth(url: &str, accept: Option<&str>) -> Result<Vec<u8>> {
     let build = |authorization: Option<&str>| {
         let mut req = ureq::get(url);
         if let Some(a) = accept {
-            req = req.set("Accept", a);
+            req = req.header("Accept", a);
         }
         if let Some(value) = authorization {
-            req = req.set("Authorization", value);
+            req = req.header("Authorization", value);
         }
         req
     };
 
-    let response = match build(None).call() {
+    let response = match send(build(None)) {
         Ok(r) => r,
-        Err(ureq::Error::Status(401, r)) => {
-            let challenge = r.header("WWW-Authenticate").unwrap_or_default().to_string();
+        Err(HttpError::Status(401, r)) => {
+            let challenge = r
+                .headers()
+                .get("WWW-Authenticate")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
             let authorization = if challenge.trim_start().starts_with("Basic") {
                 // A registry that wants Basic directly, with no token to redeem.
                 credentials
@@ -226,8 +259,7 @@ fn get_with_auth(url: &str, accept: Option<&str>) -> Result<Vec<u8>> {
             } else {
                 format!("Bearer {}", fetch_token(&challenge, credentials.as_ref())?)
             };
-            build(Some(&authorization))
-                .call()
+            send(build(Some(&authorization)))
                 .map_err(|e| enrich_unauthorized(url, e, credentials.is_some()))?
         }
         Err(e) => return Err(http_error(url, e)),
@@ -235,18 +267,19 @@ fn get_with_auth(url: &str, accept: Option<&str>) -> Result<Vec<u8>> {
 
     let mut body = Vec::new();
     response
+        .into_body()
         .into_reader()
         .read_to_end(&mut body)
         .with_context(|| format!("reading response body from {url}"))?;
     Ok(body)
 }
 
-fn http_error(url: &str, e: ureq::Error) -> anyhow::Error {
+fn http_error(url: &str, e: HttpError) -> anyhow::Error {
     let detail = match e {
-        ureq::Error::Status(code, r) => {
+        HttpError::Status(code, mut r) => {
             // The body usually carries the registry's own error text, which is far more
             // useful than the status line alone ("name unknown", "unauthorized").
-            let body = r.into_string().unwrap_or_default();
+            let body = r.body_mut().read_to_string().unwrap_or_default();
             let trimmed = body.trim();
             if trimmed.is_empty() {
                 format!("HTTP {code}")
@@ -254,7 +287,7 @@ fn http_error(url: &str, e: ureq::Error) -> anyhow::Error {
                 format!("HTTP {code}: {trimmed}")
             }
         }
-        other => other.to_string(),
+        HttpError::Transport(other) => other.to_string(),
     };
     AmError::DevcontainerBuildFailed(format!("fetching {url}: {detail}")).into()
 }
@@ -297,10 +330,10 @@ fn unauthorized(url: &str) -> anyhow::Error {
 /// The registry's own text is kept, because "denied: requested access to the resource is
 /// denied" and "unauthorized: authentication required" mean different things and only the
 /// registry knows which applies.
-fn enrich_unauthorized(url: &str, e: ureq::Error, had_credentials: bool) -> anyhow::Error {
+fn enrich_unauthorized(url: &str, e: HttpError, had_credentials: bool) -> anyhow::Error {
     match (&e, had_credentials) {
-        (ureq::Error::Status(401 | 403, _), false) => unauthorized(url),
-        (ureq::Error::Status(401 | 403, _), true) => {
+        (HttpError::Status(401 | 403, _), false) => unauthorized(url),
+        (HttpError::Status(401 | 403, _), true) => {
             let host = host_of(url).unwrap_or_else(|| "the registry".to_string());
             let detail = http_error(url, e).to_string();
             AmError::DevcontainerBuildFailed(format!(
@@ -343,12 +376,12 @@ fn fetch_token(challenge: &str, credentials: Option<&super::auth::Credentials>) 
         req = req.query(k, v);
     }
     if let Some(creds) = credentials {
-        req = req.set("Authorization", &creds.basic_header());
+        req = req.header("Authorization", &creds.basic_header());
     }
-    let body = req
-        .call()
+    let body = send(req)
         .map_err(|e| http_error(&realm, e))?
-        .into_string()
+        .body_mut()
+        .read_to_string()
         .with_context(|| format!("reading token response from {realm}"))?;
 
     #[derive(Deserialize)]
@@ -1155,9 +1188,9 @@ mod tests {
         let feature = parse_ref("localhost:5001/amtest/base:1.0.0");
         let url = "http://localhost:5001/v2/amtest/base/manifests/1.0.0";
 
-        let anonymous = ureq::get(url).set("Accept", MANIFEST_ACCEPT).call();
+        let anonymous = send(ureq::get(url).header("Accept", MANIFEST_ACCEPT));
         assert!(
-            matches!(anonymous, Err(ureq::Error::Status(401, _))),
+            matches!(anonymous, Err(HttpError::Status(401, _))),
             "the test registry is not actually private: {anonymous:?}"
         );
 
