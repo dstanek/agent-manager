@@ -320,8 +320,11 @@ fn handle_connection(
                 if line.trim().is_empty() {
                     break;
                 }
-                if let Some(value) = line.strip_prefix("Authorization: ") {
-                    authorization = Some(value.trim().to_string());
+                // Header names are case-insensitive; ureq sends them lowercased.
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("Authorization") {
+                        authorization = Some(value.trim().to_string());
+                    }
                 }
             }
             Err(_) => break,
